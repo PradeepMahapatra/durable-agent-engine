@@ -63,7 +63,16 @@
 - [x] `docs/learning/S6.md`
 - [x] ruff clean, pytest green, committed and pushed
 
+## S7: Gemini example agent + Docker (done)
+
+- [x] `examples/research_agent.py`: plan -> 3 sections -> review -> wait for "approve" -> idempotent publish (newsletter via the fake email service); `GEMINI_API_KEY`, `GEMINI_MODEL`; SDK retries 429/503; `FAKE_LLM=1` fake
+- [x] `scripts/demo_crash.sh`: SIGKILL the worker mid-run, start another, show that finished LLM calls are not repeated
+- [x] Multi-stage, non-root `Dockerfile`; `.dockerignore`; compose: postgres, migrate, api (health check), worker-1, worker-2; CI builds the image
+- [x] Tests with a fake LLM (never the real API): approval + single publish; crash mid-run repeats only the interrupted call; bad plan is asked again; built-in fake; missing settings
+- [x] Fixed: test runs left in the dev database were picked up by real workers (fixture now also cleans up after each test)
+- [x] `docs/learning/S7.md`
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S7: Gemini example agent + Docker
 - [ ] S8: README + interview notes

@@ -33,8 +33,15 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: pip install -e ".[dev]"
+      - run: pip install -e ".[dev,gemini]"
       - run: ruff check .
       - run: ruff format --check .
       - run: python -m durable_engine.migrate
       - run: pytest -v
+
+  # The image the API and workers run in must build.
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t durable-agent-engine .

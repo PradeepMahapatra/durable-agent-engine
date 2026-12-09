@@ -1,10 +1,29 @@
-# Local development database only. The password is not a secret.
+# Postgres for local development, plus the whole system (API + 2 workers) as containers.
+#   docker compose up -d --wait postgres     # just the database (development, tests)
+#   docker compose up -d --build             # everything; set GEMINI_* or FAKE_LLM=1 in .env
+
+# Settings shared by the API and the workers.
+x-app: &app
+  build: .
+  image: durable-agent-engine
+  environment:
+    DATABASE_URL: postgresql://durable:durable@postgres:5432/durable
+    WORKFLOW_MODULES: examples.research_agent
+    GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    GEMINI_MODEL: ${GEMINI_MODEL:-}
+    FAKE_LLM: ${FAKE_LLM:-}
+    FAKE_LLM_SECONDS: ${FAKE_LLM_SECONDS:-2}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
 services:
   postgres:
     image: postgres:17
     environment:
       POSTGRES_USER: durable
-      POSTGRES_PASSWORD: durable
+      POSTGRES_PASSWORD: durable # local development only, not a secret
       POSTGRES_DB: durable
     ports:
       - "5433:5432" # host 5433 -> container 5432, so it never clashes with a local Postgres
@@ -15,6 +34,35 @@ services:
       interval: 2s
       timeout: 5s
       retries: 15
+
+  # Applies migrations once, then exits; the API and workers start after it succeeded.
+  migrate:
+    build: .
+    image: durable-agent-engine
+    command: ["python", "-m", "durable_engine.migrate"]
+    environment:
+      DATABASE_URL: postgresql://durable:durable@postgres:5432/durable
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *app
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  worker-1:
+    <<: *app
+    command: ["python", "-m", "durable_engine.worker", "--id", "worker-1", "--import", "examples.research_agent"]
+
+  worker-2:
+    <<: *app
+    command: ["python", "-m", "durable_engine.worker", "--id", "worker-2", "--import", "examples.research_agent"]
 
 volumes:
   pgdata:

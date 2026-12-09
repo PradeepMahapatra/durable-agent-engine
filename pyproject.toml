@@ -7,6 +7,7 @@ dependencies = ["psycopg[binary]>=3.3", "fastapi>=0.115", "uvicorn>=0.30"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.8", "httpx2>=2.18"]  # httpx2: FastAPI's TestClient
+gemini = ["google-genai>=3.8"]  # only examples/research_agent.py needs it
 
 [build-system]
 requires = ["hatchling"]
@@ -22,3 +23,4 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # so tests can import examples/
