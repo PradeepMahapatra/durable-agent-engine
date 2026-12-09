@@ -26,7 +26,8 @@ beats clever.
 - A finished step is checkpointed in `step_results` (primary key `(run_id, step_key)`). On replay, `ctx.step` returns the stored output and does not call `fn` again.
 - **Determinism rule:** the code of a workflow *between* steps must be deterministic. Given the same input and the same step outputs, it must call the same steps with the same keys in the same order. Anything that can differ between runs (time, random numbers, uuids, network, file reads, LLM calls, environment variables) must happen *inside* a step, so its result is recorded once and replayed after that.
 - Step keys must be unique within a run. A step key in a loop includes the loop index (`f"fetch-{i}"`).
-- Step outputs must be JSON-serializable: they are stored as `jsonb`.
+- Step outputs must be JSON-serializable: they are stored as `jsonb`. `ctx.step` returns the value as stored (JSON round trip) on the first run too, so first run and replay see the same value.
+- Engine functions take the connection as their first argument (`start_workflow(conn, name, input)`, `run_once(conn, run_id)`). No global connection.
 - Claiming (S3): workers claim runs with `SELECT ... FOR UPDATE SKIP LOCKED`, take a lease (`lease_owner`, `lease_expires_at`) and renew it with heartbeats. A run whose lease expired can be claimed by another worker.
 - Fencing (S3): each claim increments `attempt`. Every write a worker makes for a run includes `AND attempt = <the attempt it claimed>`. If 0 rows change, the worker lost the run and must stop at once.
 
@@ -36,7 +37,7 @@ Python 3.13, psycopg 3, Postgres 17 (docker compose, host port 5433), pytest, ru
 
 ## Layout
 
-- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner.
+- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `WorkflowContext.step`, `run_once`.
 - `migrations/` numbered SQL files, applied in filename order, each once.
 - `tests/` pytest tests. They need the Postgres from docker compose.
 - `docs/learning/` one plain-English explainer per session. `docs/prompts/` the session prompts.

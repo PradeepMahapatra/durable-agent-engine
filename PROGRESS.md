@@ -10,9 +10,18 @@
 - [x] `docs/learning/S1.md`
 - [x] ruff clean, pytest green, committed and pushed
 
+## S2: core single-process engine (done)
+
+- [x] `@workflow` decorator with a registry; `start_workflow(conn, name, input)` inserts a run, returns its id
+- [x] `WorkflowContext.step(key, fn)`: replays the stored output, or runs `fn` and stores the output in one `INSERT`
+- [x] `run_once(conn, run_id)`: marks running, executes, marks completed with the result or failed with the traceback
+- [x] Clear errors: non-JSON output (`TypeError`), duplicate step key (`ValueError`), unknown workflow name
+- [x] Tests: 4-step workflow completes; crash after step 2 then re-run does not execute steps 1-2 again; duplicate key; non-JSON output
+- [x] `docs/learning/S2.md`
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S2: core engine (`@workflow`, `ctx.step`, checkpoint + replay)
 - [ ] S3: workers, leases, heartbeats, fencing (`FOR UPDATE SKIP LOCKED`, `attempt`)
 - [ ] S4: retries, dead-letter, idempotency
 - [ ] S5: chaos benchmark (kill workers, prove nothing lost and nothing done twice)
