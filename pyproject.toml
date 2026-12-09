@@ -1,0 +1,24 @@
+[project]
+name = "durable-engine"
+version = "0.1.0"
+description = "A small durable execution engine for AI agent workflows, on Postgres."
+requires-python = ">=3.13"
+dependencies = ["psycopg[binary]>=3.3"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+# E/F: real errors, I: import order, UP: modern syntax, B: likely bugs
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
