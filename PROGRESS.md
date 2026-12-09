@@ -32,9 +32,19 @@
 - [x] `docs/learning/S3.md`
 - [x] ruff clean, pytest green, committed and pushed
 
+## S4: retries, dead-letter, idempotency (done)
+
+- [x] `002_retries.sql`: `max_attempts` (default 5); status `failed` replaced by `dead`
+- [x] Failed attempt: back to `pending`, `next_run_at = now() + retry_delay(attempt)` (exponential backoff + jitter); `dead` after `max_attempts`; crash loops also end `dead`
+- [x] `python -m durable_engine.deadletter list | requeue <run_id>` (requeue keeps steps and the fencing token)
+- [x] Optional per-step timeout: `ctx.step(key, fn, timeout=s)`
+- [x] `ctx.idempotency_key(step_key)` = `"run_id:step_key"`; fake email service on `sent_emails` (`UNIQUE` key, `ON CONFLICT DO NOTHING`)
+- [x] Tests: backoff timing; dead after max attempts; crash loop goes dead; requeue; crash between sending and recording sends exactly one email; step timeout
+- [x] `docs/learning/S4.md` (exactly-once effect = at-least-once execution + idempotent receiver)
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S4: retries, dead-letter, idempotency
 - [ ] S5: chaos benchmark (kill workers, prove nothing lost and nothing done twice)
 - [ ] S6: timers, signals, HTTP API (FastAPI)
 - [ ] S7: Gemini example agent + Docker

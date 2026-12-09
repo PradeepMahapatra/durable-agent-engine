@@ -1,6 +1,8 @@
 """The core engine: @workflow, start_workflow, claim_run, WorkflowContext.step, execute_run."""
 
 import json
+import random
+import threading
 import traceback
 import uuid
 from collections.abc import Callable
@@ -12,6 +14,11 @@ import psycopg
 
 # How long a claim stays valid without a heartbeat. After that, another worker may take the run.
 LEASE_DURATION = timedelta(seconds=15)
+
+# Retries: a failed run waits about 1 s, 2 s, 4 s, ... (at most 10 min) before its next attempt.
+DEFAULT_MAX_ATTEMPTS = 5
+RETRY_BASE_SECONDS = 1.0
+RETRY_CAP_SECONDS = 600.0
 
 # Workflow name -> function. Filled by @workflow when a module defining workflows is imported.
 WORKFLOWS: dict[str, Callable[["WorkflowContext", Any], Any]] = {}
@@ -28,6 +35,7 @@ class ClaimedRun:
     run_id: uuid.UUID
     worker_id: str
     attempt: int
+    max_attempts: int
     name: str
     input: Any
 
@@ -56,15 +64,31 @@ def _to_json(value: Any, what: str) -> str:
         raise TypeError(f"{what} must be JSON-serializable, got {type(value).__name__}: {e}") from e
 
 
-def start_workflow(conn: psycopg.Connection, name: str, input: Any) -> uuid.UUID:
+def start_workflow(
+    conn: psycopg.Connection, name: str, input: Any, max_attempts: int = DEFAULT_MAX_ATTEMPTS
+) -> uuid.UUID:
     """Create a pending run of the workflow `name` and return its id."""
     if name not in WORKFLOWS:
         raise ValueError(f"unknown workflow {name!r}")
     row = conn.execute(
-        "INSERT INTO workflow_runs (name, input) VALUES (%s, %s::jsonb) RETURNING id",
-        (name, _to_json(input, "workflow input")),
+        """
+        INSERT INTO workflow_runs (name, input, max_attempts) VALUES (%s, %s::jsonb, %s)
+        RETURNING id
+        """,
+        (name, _to_json(input, "workflow input"), max_attempts),
     ).fetchone()
     return row[0]
+
+
+def retry_delay(attempt: int) -> timedelta:
+    """How long to wait after failed attempt number `attempt` (1, 2, ...) before the next one.
+
+    Exponential backoff: the ceiling doubles each attempt (1 s, 2 s, 4 s, ...) up to
+    RETRY_CAP_SECONDS. Jitter: the actual wait is a random 50-100% of the ceiling, so runs
+    that failed together (say, an API was down) do not all retry in the same instant.
+    """
+    ceiling = min(RETRY_CAP_SECONDS, RETRY_BASE_SECONDS * 2 ** (attempt - 1))
+    return timedelta(seconds=ceiling * random.uniform(0.5, 1.0))
 
 
 def claim_run(conn: psycopg.Connection, worker_id: str) -> ClaimedRun | None:
@@ -90,7 +114,7 @@ def claim_run(conn: psycopg.Connection, worker_id: str) -> ClaimedRun | None:
             LIMIT 1
             FOR UPDATE SKIP LOCKED
         )
-        RETURNING id, attempt, name, input
+        RETURNING id, attempt, max_attempts, name, input
         """,
         # Only runs this process can execute: a worker must not claim, then fail, a run
         # whose workflow it never imported.
@@ -98,8 +122,8 @@ def claim_run(conn: psycopg.Connection, worker_id: str) -> ClaimedRun | None:
     ).fetchone()
     if row is None:
         return None
-    run_id, attempt, name, input = row
-    return ClaimedRun(run_id, worker_id, attempt, name, input)
+    run_id, attempt, max_attempts, name, input = row
+    return ClaimedRun(run_id, worker_id, attempt, max_attempts, name, input)
 
 
 def _check_lease(conn: psycopg.Connection, claimed: ClaimedRun) -> None:
@@ -130,8 +154,20 @@ class WorkflowContext:
         self.claimed = claimed
         self.keys_used: set[str] = set()
 
-    def step(self, key: str, fn: Callable[[], Any]) -> Any:
-        """Return step `key`'s checkpointed output; the first time, call fn and checkpoint it."""
+    def idempotency_key(self, step_key: str) -> str:
+        """The same text every time step `step_key` of this run executes, retries included.
+
+        Pass it to the receiver of a side effect (an email or payment API) so it can drop
+        the duplicate when the step runs a second time.
+        """
+        return f"{self.claimed.run_id}:{step_key}"
+
+    def step(self, key: str, fn: Callable[[], Any], timeout: float | None = None) -> Any:
+        """Return step `key`'s checkpointed output; the first time, call fn and checkpoint it.
+
+        With `timeout` (seconds), a call of fn that takes longer raises TimeoutError, which
+        fails the attempt like any other error.
+        """
         run_id = self.claimed.run_id
         if key in self.keys_used:
             raise ValueError(f"step key {key!r} was used twice in run {run_id}")
@@ -144,7 +180,7 @@ class WorkflowContext:
         if row is not None:
             return row[0]  # replay: fn is not called again
 
-        output = _to_json(fn(), f"output of step {key!r}")
+        output = _to_json(_call_with_timeout(fn, timeout, key), f"output of step {key!r}")
         # Fencing check and checkpoint in one transaction: the step row (finished + output)
         # is written only if this worker still holds the run.
         with self.conn.transaction():
@@ -158,23 +194,50 @@ class WorkflowContext:
         return json.loads(output)
 
 
+def _call_with_timeout(fn: Callable[[], Any], timeout: float | None, key: str) -> Any:
+    """Call fn(); raise TimeoutError if it runs longer than `timeout` seconds."""
+    if timeout is None:
+        return fn()
+    outcome: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            outcome["value"] = fn()
+        except BaseException as e:
+            outcome["error"] = e
+
+    # shortcut: Python cannot kill a thread, so a timed-out fn keeps running in the background
+    # and its result is thrown away; run steps in a subprocess if that ever matters.
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    if thread.is_alive():
+        raise TimeoutError(f"step {key!r} took longer than {timeout} s")
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
 def _finish(
     conn: psycopg.Connection,
     claimed: ClaimedRun,
     status: str,
     result: str | None = None,
     error: str | None = None,
+    retry_in: timedelta = timedelta(0),
 ) -> None:
-    """Mark the run completed or failed and drop the lease, only if we still own it."""
+    """Set the run's new status and drop the lease, only if we still own it."""
     # One UPDATE checks the fencing token and writes in the same atomic statement.
     cur = conn.execute(
         """
         UPDATE workflow_runs
-        SET status = %s, result = %s::jsonb, error = %s,
+        SET status = %s, result = %s::jsonb,
+            error = COALESCE(%s, error),  -- a completed run keeps its last attempt's error
+            next_run_at = now() + %s,     -- only matters for 'pending' (a retry)
             lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
         WHERE id = %s AND lease_owner = %s AND attempt = %s
         """,
-        (status, result, error, claimed.run_id, claimed.worker_id, claimed.attempt),
+        (status, result, error, retry_in, claimed.run_id, claimed.worker_id, claimed.attempt),
     )
     if cur.rowcount == 0:
         raise LeaseLostError(
@@ -183,10 +246,24 @@ def _finish(
 
 
 def execute_run(conn: psycopg.Connection, claimed: ClaimedRun) -> None:
-    """Execute a claimed run until it completes or fails, replaying checkpointed steps.
+    """Execute a claimed run, replaying checkpointed steps, until it completes or fails.
 
-    Raises LeaseLostError, and writes nothing more, if another worker took the run over.
+    A failed attempt goes back to 'pending' with next_run_at pushed back by retry_delay();
+    the run becomes 'dead' when its last attempt fails. Raises LeaseLostError, and writes
+    nothing more, if another worker took the run over.
     """
+    if claimed.attempt > claimed.max_attempts:
+        # The last attempt crashed or lost its lease, so it never reached the retry logic
+        # below. Without this check, a run that kills its worker would be retried forever.
+        _finish(
+            conn,
+            claimed,
+            "dead",
+            error=f"gave up at attempt {claimed.attempt} (max_attempts {claimed.max_attempts}):"
+            " the last attempt crashed or lost its lease",
+        )
+        return
+
     # Only Exception is caught: a crash (process killed, KeyboardInterrupt) leaves the run
     # 'running' with its checkpoints, and another worker resumes it once the lease expires.
     try:
@@ -195,6 +272,10 @@ def execute_run(conn: psycopg.Connection, claimed: ClaimedRun) -> None:
     except LeaseLostError:
         raise  # not a workflow failure: the run belongs to someone else now
     except Exception:
-        _finish(conn, claimed, "failed", error=traceback.format_exc())
+        error = traceback.format_exc()
+        if claimed.attempt >= claimed.max_attempts:
+            _finish(conn, claimed, "dead", error=error)
+        else:
+            _finish(conn, claimed, "pending", error=error, retry_in=retry_delay(claimed.attempt))
         return
     _finish(conn, claimed, "completed", result=result)

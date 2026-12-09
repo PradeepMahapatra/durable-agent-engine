@@ -30,8 +30,13 @@ beats clever.
 - Engine functions take the connection as their first argument (`start_workflow(conn, name, input)`, `claim_run(conn, worker_id)`, `execute_run(conn, claimed)`). No global connection.
 - A run is only ever executed under a claim. `claim_run` is one statement: `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING ...`. It increments `attempt`, sets `lease_owner` and a 15 s lease (`LEASE_DURATION`). Claimable: `pending` and due, or `running` with an expired lease. A worker claims only runs of workflows registered in its process.
 - The worker's heartbeat thread extends the lease every 5 s on its own connection (never the run's connection).
-- Fencing: every write for a run (step result, completion, failure, heartbeat) checks `lease_owner = <me> AND attempt = <my attempt>` in the same atomic operation as the write. Step writes: `with conn.transaction():` + `SELECT ... FOR UPDATE` check + `INSERT`. Single-row updates: the check is in the `UPDATE`'s `WHERE`, then check `rowcount`. A failed check raises `LeaseLostError`; never catch it as a workflow failure.
+- Fencing: every write for a run (step result, completion, retry, dead, heartbeat) checks `lease_owner = <me> AND attempt = <my attempt>` in the same atomic operation as the write. Step writes: `with conn.transaction():` + `SELECT ... FOR UPDATE` check + `INSERT`. Single-row updates: the check is in the `UPDATE`'s `WHERE`, then check `rowcount`. A failed check raises `LeaseLostError`; never catch it as a workflow failure.
 - SIGTERM/SIGINT: the handler only sets a stop flag; the worker finishes the current run, then exits.
+- Statuses: `pending`, `running`, `completed`, `dead` (`failed` was removed in `002_retries.sql`).
+- Retries: a failed attempt goes back to `pending` with `next_run_at = now() + retry_delay(attempt)` (exponential backoff from 1 s, cap 10 min, 50-100 % jitter). When `attempt >= max_attempts` (default 5, per run) it becomes `dead`. A claim with `attempt > max_attempts` (the last attempt crashed) marks the run `dead` without running it.
+- `attempt` never decreases: it is the fencing token. `deadletter requeue` raises `max_attempts` instead, and keeps the finished steps.
+- Side effects: a step that changes the outside world passes `ctx.idempotency_key(step_key)` (`"<run_id>:<step_key>"`) to the receiver, and the receiver drops repeats atomically (`UNIQUE` + `ON CONFLICT DO NOTHING`). Never make an idempotency key inside the step (`uuid4()`): it must be the same on every execution. Exactly-once effect = at-least-once execution + idempotent receiver.
+- `ctx.step(key, fn, timeout=s)` runs `fn` in a daemon thread and raises `TimeoutError` after `s` seconds; the thread cannot be killed and may still finish its side effect.
 
 ## Stack
 
@@ -39,7 +44,7 @@ Python 3.13, psycopg 3, Postgres 17 (docker compose, host port 5433), pytest, ru
 
 ## Layout
 
-- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI.
+- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI, `deadletter.py` dead-letter CLI, `fake_email.py` idempotent fake email service (table `sent_emails`).
 - `migrations/` numbered SQL files, applied in filename order, each once.
 - `tests/` pytest tests. They need the Postgres from docker compose. They share the dev database: the `conn` fixture (`tests/conftest.py`) deletes only runs of workflows the tests registered.
 - `docs/learning/` one plain-English explainer per session. `docs/prompts/` the session prompts.
@@ -57,6 +62,8 @@ ruff check . && ruff format --check .   # lint and format check (ruff format . t
 pytest -v                               # run tests
 
 python -m durable_engine.worker --id w1 --import my_app.workflows   # run a worker (Ctrl-C stops it after the current run)
+python -m durable_engine.deadletter list               # runs that used up their attempts
+python -m durable_engine.deadletter requeue <run_id>   # 5 more attempts, resumes after the last finished step
 
 docker compose down                # stop Postgres (add -v to delete its data)
 ```

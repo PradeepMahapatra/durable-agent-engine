@@ -95,20 +95,20 @@ def test_crash_after_step_2_resumes_without_rerunning_steps(conn):
 
 
 def test_duplicate_step_key_fails_the_run(conn):
-    run_id = start_workflow(conn, "same_key_twice", None)
+    run_id = start_workflow(conn, "same_key_twice", None, max_attempts=1)
     run_once(conn, run_id)
 
     status, _, error = fetch_run(conn, run_id)
-    assert status == "failed"
+    assert status == "dead"
     assert "step key 'x' was used twice" in error
 
 
 def test_non_json_output_fails_the_run_and_is_not_stored(conn):
-    run_id = start_workflow(conn, "returns_a_set", None)
+    run_id = start_workflow(conn, "returns_a_set", None, max_attempts=1)
     run_once(conn, run_id)
 
     status, _, error = fetch_run(conn, run_id)
-    assert status == "failed"
+    assert status == "dead"
     assert "output of step 'bad' must be JSON-serializable, got set" in error
     assert step_keys(conn, run_id) == set()
 
