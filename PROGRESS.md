@@ -73,6 +73,11 @@
 - [x] `docs/learning/S7.md`
 - [x] ruff clean, pytest green, committed and pushed
 
-## Next sessions
+## S8: README + interview notes (done)
 
-- [ ] S8: README + interview notes
+- [x] `README.md`: pitch ("autosave for AI agents"), mermaid architecture and run-status diagrams, how it works (steps, replay, leases, fencing, idempotency, retries, timers, signals), results table copied from `bench/results.md`, design trade-offs, quickstart, layout
+- [x] `docs/interview-notes.md`: 15 interview questions answered from the code; numbers only from `bench/results.md` and code constants
+- [x] `docs/learning/S8.md`
+- [x] ruff clean, pytest green, committed and pushed
+
+All sessions done.
