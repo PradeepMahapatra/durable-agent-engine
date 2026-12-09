@@ -43,9 +43,17 @@
 - [x] `docs/learning/S4.md` (exactly-once effect = at-least-once execution + idempotent receiver)
 - [x] ruff clean, pytest green, committed and pushed
 
+## S5: chaos benchmark (done)
+
+- [x] `python -m bench.chaos --runs M`: 4 worker processes, M five-step workflows (3 fake LLM calls of 20-200 ms, 1 tool call, 1 idempotent email), a random worker SIGKILLed every 3 s and replaced
+- [x] Invariants checked independently of the engine: 0 lost runs, 0 duplicate emails (counted by recipient), every email sent, every result correct; exit code 1 on failure
+- [x] Metrics: kills, runs resumed, throughput, p50/p95 latency, LLM calls made vs naive restart (saved)
+- [x] `bench/results.md`: M=2,000 (67 kills) and M=10,000 (324 kills), all invariants passed, so no root-cause fix was needed
+- [x] `docs/learning/S5.md`
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S5: chaos benchmark (kill workers, prove nothing lost and nothing done twice)
 - [ ] S6: timers, signals, HTTP API (FastAPI)
 - [ ] S7: Gemini example agent + Docker
 - [ ] S8: README + interview notes

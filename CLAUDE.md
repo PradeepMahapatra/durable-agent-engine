@@ -13,7 +13,7 @@ beats clever.
 - Work one session at a time (see `PROGRESS.md`). Do only the current session. Do not start the next one.
 - Raw SQL through psycopg 3. No ORM. No Temporal, Celery, or any other task queue.
 - Do not add a dependency without asking. FastAPI arrives in S6, Gemini SDK in S7, nothing else.
-- Schema changes only through a new numbered file in `migrations/` (`002_...sql`). Never edit a migration that has been applied.
+- Schema changes only through a new numbered file in `migrations/` (`002_...sql`). Never edit a migration that has been applied. Exception: `bench/` creates its own `bench_*` scratch tables.
 - Connections are autocommit (`durable_engine.db.connect()`). Any group of statements that must succeed or fail together goes in `with conn.transaction():`.
 - Every `UPDATE workflow_runs` sets `updated_at = now()`. There is no trigger.
 - Time for leases, heartbeats and timers comes from the database (`now()`), never from the worker's clock.
@@ -47,6 +47,7 @@ Python 3.13, psycopg 3, Postgres 17 (docker compose, host port 5433), pytest, ru
 - `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI, `deadletter.py` dead-letter CLI, `fake_email.py` idempotent fake email service (table `sent_emails`).
 - `migrations/` numbered SQL files, applied in filename order, each once.
 - `tests/` pytest tests. They need the Postgres from docker compose. They share the dev database: the `conn` fixture (`tests/conftest.py`) deletes only runs of workflows the tests registered.
+- `bench/` chaos benchmark (`chaos.py`, workflow `chaos_agent`) and its results table (`results.md`, one row per benchmark run).
 - `docs/learning/` one plain-English explainer per session. `docs/prompts/` the session prompts.
 
 ## Commands
@@ -64,6 +65,8 @@ pytest -v                               # run tests
 python -m durable_engine.worker --id w1 --import my_app.workflows   # run a worker (Ctrl-C stops it after the current run)
 python -m durable_engine.deadletter list               # runs that used up their attempts
 python -m durable_engine.deadletter requeue <run_id>   # 5 more attempts, resumes after the last finished step
+
+python -m bench.chaos --runs 2000   # chaos benchmark (~4 min): random SIGKILLs, checks invariants, appends to bench/results.md
 
 docker compose down                # stop Postgres (add -v to delete its data)
 ```
