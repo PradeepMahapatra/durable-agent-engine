@@ -20,9 +20,20 @@
 - [x] `docs/learning/S2.md`
 - [x] ruff clean, pytest green, committed and pushed
 
+## S3: workers, leases, fencing (done)
+
+- [x] `python -m durable_engine.worker --id w1 [--import MODULE]`: claim and execute loop
+- [x] `claim_run`: one `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING`; increments `attempt`, 15 s lease; expired leases are claimable
+- [x] Heartbeat thread (own connection) extends the lease every 5 s while the run executes
+- [x] Fencing on every write (step result, completion, failure, heartbeat): `lease_owner` AND `attempt`; `LeaseLostError` stops the run
+- [x] SIGTERM / SIGINT: finish the current run, then exit 0
+- [x] `run_once` replaced by `claim_run` + `execute_run`; S2 tests moved onto them
+- [x] Tests: 4 workers x 200 workflows exactly once; stolen lease cannot write (step, completion, failure); dead worker's run resumed from its last finished step; heartbeat; SIGTERM
+- [x] `docs/learning/S3.md`
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S3: workers, leases, heartbeats, fencing (`FOR UPDATE SKIP LOCKED`, `attempt`)
 - [ ] S4: retries, dead-letter, idempotency
 - [ ] S5: chaos benchmark (kill workers, prove nothing lost and nothing done twice)
 - [ ] S6: timers, signals, HTTP API (FastAPI)

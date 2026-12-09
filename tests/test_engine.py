@@ -1,16 +1,14 @@
 import pytest
 
-from durable_engine.db import connect
-from durable_engine.engine import run_once, start_workflow, workflow
-from durable_engine.migrate import apply_migrations
+from durable_engine.engine import claim_run, execute_run, start_workflow, workflow
 
 calls: list[str] = []  # names of the step functions that really ran
 crash = {"after_step_2": False}
 
 
 class Crash(BaseException):
-    """Stands in for the process dying. run_once catches only Exception, so this escapes and
-    leaves the run half-done in the database, like a kill -9 would."""
+    """Stands in for the process dying. execute_run catches only Exception, so this escapes
+    and leaves the run half-done in the database, like a kill -9 would."""
 
 
 def track(name, value):
@@ -39,13 +37,17 @@ def returns_a_set(ctx, _):
     ctx.step("bad", lambda: {1, 2})
 
 
-@pytest.fixture
-def conn():
+@pytest.fixture(autouse=True)
+def reset():
     calls.clear()
     crash["after_step_2"] = False
-    with connect() as conn:
-        apply_migrations(conn)
-        yield conn
+
+
+def run_once(conn, run_id):
+    """Claim run_id and execute it, as a worker would."""
+    claimed = claim_run(conn, "test-worker")
+    assert claimed is not None and claimed.run_id == run_id
+    execute_run(conn, claimed)
 
 
 def fetch_run(conn, run_id):
@@ -79,6 +81,11 @@ def test_crash_after_step_2_resumes_without_rerunning_steps(conn):
     assert fetch_run(conn, run_id)[0] == "running"  # left behind, like after a real crash
     assert step_keys(conn, run_id) == {"one", "two"}
 
+    # The crashed process still holds the lease. Expire it instead of waiting 15 s.
+    conn.execute(
+        "UPDATE workflow_runs SET lease_expires_at = now() - interval '1 second' WHERE id = %s",
+        (run_id,),
+    )
     crash["after_step_2"] = False
     run_once(conn, run_id)
 

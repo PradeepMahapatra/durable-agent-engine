@@ -27,9 +27,11 @@ beats clever.
 - **Determinism rule:** the code of a workflow *between* steps must be deterministic. Given the same input and the same step outputs, it must call the same steps with the same keys in the same order. Anything that can differ between runs (time, random numbers, uuids, network, file reads, LLM calls, environment variables) must happen *inside* a step, so its result is recorded once and replayed after that.
 - Step keys must be unique within a run. A step key in a loop includes the loop index (`f"fetch-{i}"`).
 - Step outputs must be JSON-serializable: they are stored as `jsonb`. `ctx.step` returns the value as stored (JSON round trip) on the first run too, so first run and replay see the same value.
-- Engine functions take the connection as their first argument (`start_workflow(conn, name, input)`, `run_once(conn, run_id)`). No global connection.
-- Claiming (S3): workers claim runs with `SELECT ... FOR UPDATE SKIP LOCKED`, take a lease (`lease_owner`, `lease_expires_at`) and renew it with heartbeats. A run whose lease expired can be claimed by another worker.
-- Fencing (S3): each claim increments `attempt`. Every write a worker makes for a run includes `AND attempt = <the attempt it claimed>`. If 0 rows change, the worker lost the run and must stop at once.
+- Engine functions take the connection as their first argument (`start_workflow(conn, name, input)`, `claim_run(conn, worker_id)`, `execute_run(conn, claimed)`). No global connection.
+- A run is only ever executed under a claim. `claim_run` is one statement: `UPDATE ... WHERE id = (SELECT ... FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING ...`. It increments `attempt`, sets `lease_owner` and a 15 s lease (`LEASE_DURATION`). Claimable: `pending` and due, or `running` with an expired lease. A worker claims only runs of workflows registered in its process.
+- The worker's heartbeat thread extends the lease every 5 s on its own connection (never the run's connection).
+- Fencing: every write for a run (step result, completion, failure, heartbeat) checks `lease_owner = <me> AND attempt = <my attempt>` in the same atomic operation as the write. Step writes: `with conn.transaction():` + `SELECT ... FOR UPDATE` check + `INSERT`. Single-row updates: the check is in the `UPDATE`'s `WHERE`, then check `rowcount`. A failed check raises `LeaseLostError`; never catch it as a workflow failure.
+- SIGTERM/SIGINT: the handler only sets a stop flag; the worker finishes the current run, then exits.
 
 ## Stack
 
@@ -37,9 +39,9 @@ Python 3.13, psycopg 3, Postgres 17 (docker compose, host port 5433), pytest, ru
 
 ## Layout
 
-- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `WorkflowContext.step`, `run_once`.
+- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI.
 - `migrations/` numbered SQL files, applied in filename order, each once.
-- `tests/` pytest tests. They need the Postgres from docker compose.
+- `tests/` pytest tests. They need the Postgres from docker compose. They share the dev database: the `conn` fixture (`tests/conftest.py`) deletes only runs of workflows the tests registered.
 - `docs/learning/` one plain-English explainer per session. `docs/prompts/` the session prompts.
 
 ## Commands
@@ -53,6 +55,8 @@ python -m durable_engine.migrate   # apply new migrations (safe to re-run)
 
 ruff check . && ruff format --check .   # lint and format check (ruff format . to fix)
 pytest -v                               # run tests
+
+python -m durable_engine.worker --id w1 --import my_app.workflows   # run a worker (Ctrl-C stops it after the current run)
 
 docker compose down                # stop Postgres (add -v to delete its data)
 ```
