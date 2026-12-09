@@ -52,8 +52,18 @@
 - [x] `docs/learning/S5.md`
 - [x] ruff clean, pytest green, committed and pushed
 
+## S6: timers, signals, HTTP API (done)
+
+- [x] `004_timers_signals.sql`: status `waiting`; table `signals` (PK `(run_id, name)`)
+- [x] `ctx.sleep(key, seconds)`: wake-up time checkpointed once (database clock); run parked as `pending` with `next_run_at`; survives worker restarts
+- [x] `ctx.wait_for_signal(key, name)` and `send_signal`: signal before or after the wait; run row lock prevents lost wake-ups; first signal with a name wins
+- [x] Parking raises `Suspended` (BaseException) and gives the attempt back (`max_attempts + 1`)
+- [x] FastAPI app `durable_engine/api.py`: `POST /runs`, `GET /runs/{id}`, `POST /runs/{id}/signals/{name}`, `GET /health`
+- [x] Tests: sleep across a real worker-process restart; signal before and after the wait; first signal wins; every API endpoint and error code
+- [x] `docs/learning/S6.md`
+- [x] ruff clean, pytest green, committed and pushed
+
 ## Next sessions
 
-- [ ] S6: timers, signals, HTTP API (FastAPI)
 - [ ] S7: Gemini example agent + Docker
 - [ ] S8: README + interview notes

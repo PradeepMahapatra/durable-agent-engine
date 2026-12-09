@@ -1,4 +1,5 @@
-"""The core engine: @workflow, start_workflow, claim_run, WorkflowContext.step, execute_run."""
+"""The core engine: @workflow, start_workflow, claim_run, WorkflowContext, execute_run,
+send_signal."""
 
 import json
 import random
@@ -26,6 +27,12 @@ WORKFLOWS: dict[str, Callable[["WorkflowContext", Any], Any]] = {}
 
 class LeaseLostError(Exception):
     """This worker no longer owns the run: another worker claimed it after the lease expired."""
+
+
+class Suspended(BaseException):
+    """Raised by ctx.sleep and ctx.wait_for_signal after they parked the run. Not an error:
+    execute_run stops, and a worker resumes the run later. A BaseException, so that a
+    workflow's `except Exception` cannot swallow it."""
 
 
 @dataclass(frozen=True)
@@ -193,6 +200,68 @@ class WorkflowContext:
         # int dict keys into strings, and the first run must see what a replay will see.
         return json.loads(output)
 
+    def sleep(self, key: str, seconds: float) -> None:
+        """Durable timer: continue only after `seconds` have passed, even across restarts.
+
+        The wake-up time (database clock) is checkpointed as step `key` the first time.
+        Until it has passed, the run is parked as 'pending' with next_run_at = wake-up time,
+        and the worker moves on to other runs.
+        """
+        wake_at = self.step(
+            key,
+            lambda: self.conn.execute(
+                "SELECT (now() + %s)::text", (timedelta(seconds=seconds),)
+            ).fetchone()[0],
+        )
+        with self.conn.transaction():
+            _check_lease(self.conn, self.claimed)
+            parked = self.conn.execute(
+                """
+                UPDATE workflow_runs
+                SET status = 'pending', next_run_at = %s::timestamptz,
+                    max_attempts = max_attempts + 1,  -- waking up is not a failed attempt
+                    lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+                WHERE id = %s AND %s::timestamptz > now()
+                """,
+                (wake_at, self.claimed.run_id, wake_at),
+            ).rowcount
+        if parked:  # 0 rows: the wake-up time has passed, so carry on
+            raise Suspended
+
+    def wait_for_signal(self, key: str, name: str) -> Any:
+        """Return the payload of signal `name` sent to this run, checkpointed as step `key`.
+
+        If the signal has not arrived yet, the run is parked as 'waiting' until send_signal
+        wakes it.
+        """
+
+        def receive() -> Any:
+            with self.conn.transaction():
+                # The lease check locks the run row, and send_signal takes the same lock. So
+                # a signal cannot arrive between "not there yet" and parking the run, which
+                # would leave the run waiting forever (a lost wake-up).
+                _check_lease(self.conn, self.claimed)
+                row = self.conn.execute(
+                    "SELECT payload FROM signals WHERE run_id = %s AND name = %s",
+                    (self.claimed.run_id, name),
+                ).fetchone()
+                if row is None:
+                    self.conn.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET status = 'waiting',
+                            max_attempts = max_attempts + 1,  -- waking up is not a failed attempt
+                            lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (self.claimed.run_id,),
+                    )
+            if row is None:  # raised after the commit: raising inside would roll it back
+                raise Suspended
+            return row[0]
+
+        return self.step(key, receive)
+
 
 def _call_with_timeout(fn: Callable[[], Any], timeout: float | None, key: str) -> Any:
     """Call fn(); raise TimeoutError if it runs longer than `timeout` seconds."""
@@ -269,6 +338,8 @@ def execute_run(conn: psycopg.Connection, claimed: ClaimedRun) -> None:
     try:
         fn = WORKFLOWS[claimed.name]
         result = _to_json(fn(WorkflowContext(conn, claimed), claimed.input), "workflow result")
+    except Suspended:
+        return  # parked by ctx.sleep or ctx.wait_for_signal; a worker resumes it later
     except LeaseLostError:
         raise  # not a workflow failure: the run belongs to someone else now
     except Exception:
@@ -279,3 +350,35 @@ def execute_run(conn: psycopg.Connection, claimed: ClaimedRun) -> None:
             _finish(conn, claimed, "pending", error=error, retry_in=retry_delay(claimed.attempt))
         return
     _finish(conn, claimed, "completed", result=result)
+
+
+def send_signal(
+    conn: psycopg.Connection, run_id: uuid.UUID, name: str, payload: Any = None
+) -> bool:
+    """Deliver signal `name` with a JSON payload to a run, and wake the run if it is waiting.
+
+    Returns False if the run already has a signal with this name: the first one wins.
+    Raises LookupError if the run does not exist.
+    """
+    with conn.transaction():
+        # The same row lock wait_for_signal holds while it checks and parks (see there).
+        run = conn.execute("SELECT 1 FROM workflow_runs WHERE id = %s FOR UPDATE", (run_id,))
+        if run.fetchone() is None:
+            raise LookupError(f"run {run_id} does not exist")
+        inserted = conn.execute(
+            """
+            INSERT INTO signals (run_id, name, payload) VALUES (%s, %s, %s::jsonb)
+            ON CONFLICT (run_id, name) DO NOTHING
+            """,
+            (run_id, name, _to_json(payload, "signal payload")),
+        ).rowcount
+        if inserted:
+            # If the run waits for a different signal, it looks, finds nothing, and parks again.
+            conn.execute(
+                """
+                UPDATE workflow_runs SET status = 'pending', next_run_at = now(), updated_at = now()
+                WHERE id = %s AND status = 'waiting'
+                """,
+                (run_id,),
+            )
+    return inserted == 1

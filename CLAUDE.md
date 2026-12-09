@@ -12,7 +12,7 @@ beats clever.
 
 - Work one session at a time (see `PROGRESS.md`). Do only the current session. Do not start the next one.
 - Raw SQL through psycopg 3. No ORM. No Temporal, Celery, or any other task queue.
-- Do not add a dependency without asking. FastAPI arrives in S6, Gemini SDK in S7, nothing else.
+- Do not add a dependency without asking. Allowed: psycopg, FastAPI + uvicorn (S6), httpx2 for FastAPI's TestClient (dev), the Gemini SDK (S7). Nothing else.
 - Schema changes only through a new numbered file in `migrations/` (`002_...sql`). Never edit a migration that has been applied. Exception: `bench/` creates its own `bench_*` scratch tables.
 - Connections are autocommit (`durable_engine.db.connect()`). Any group of statements that must succeed or fail together goes in `with conn.transaction():`.
 - Every `UPDATE workflow_runs` sets `updated_at = now()`. There is no trigger.
@@ -32,10 +32,13 @@ beats clever.
 - The worker's heartbeat thread extends the lease every 5 s on its own connection (never the run's connection).
 - Fencing: every write for a run (step result, completion, retry, dead, heartbeat) checks `lease_owner = <me> AND attempt = <my attempt>` in the same atomic operation as the write. Step writes: `with conn.transaction():` + `SELECT ... FOR UPDATE` check + `INSERT`. Single-row updates: the check is in the `UPDATE`'s `WHERE`, then check `rowcount`. A failed check raises `LeaseLostError`; never catch it as a workflow failure.
 - SIGTERM/SIGINT: the handler only sets a stop flag; the worker finishes the current run, then exits.
-- Statuses: `pending`, `running`, `completed`, `dead` (`failed` was removed in `002_retries.sql`).
+- Statuses: `pending`, `running`, `waiting` (parked until a signal), `completed`, `dead` (`failed` was removed in `002_retries.sql`).
 - Retries: a failed attempt goes back to `pending` with `next_run_at = now() + retry_delay(attempt)` (exponential backoff from 1 s, cap 10 min, 50-100 % jitter). When `attempt >= max_attempts` (default 5, per run) it becomes `dead`. A claim with `attempt > max_attempts` (the last attempt crashed) marks the run `dead` without running it.
 - `attempt` never decreases: it is the fencing token. `deadletter requeue` raises `max_attempts` instead, and keeps the finished steps.
 - Side effects: a step that changes the outside world passes `ctx.idempotency_key(step_key)` (`"<run_id>:<step_key>"`) to the receiver, and the receiver drops repeats atomically (`UNIQUE` + `ON CONFLICT DO NOTHING`). Never make an idempotency key inside the step (`uuid4()`): it must be the same on every execution. Exactly-once effect = at-least-once execution + idempotent receiver.
+- `ctx.sleep(key, seconds)`: the wake-up time (`now()` + seconds, database clock) is checkpointed as step `key`; until it passes the run is parked as `pending` with `next_run_at` = wake-up time. Never `time.sleep` in a workflow.
+- `ctx.wait_for_signal(key, name)`: returns the signal's payload (checkpointed as step `key`), or parks the run as `waiting`. `send_signal` stores the signal (`signals`, PK `(run_id, name)`, first one wins) and wakes a `waiting` run. Both lock the run row first, so check-and-park is atomic (no lost wake-up). Woken runs re-check and may park again.
+- Parking raises `Suspended` (a `BaseException`, so `except Exception` cannot swallow it) after the parking transaction commits; `execute_run` catches it and returns. Parking adds 1 to `max_attempts`: waiting is not a failed attempt.
 - `ctx.step(key, fn, timeout=s)` runs `fn` in a daemon thread and raises `TimeoutError` after `s` seconds; the thread cannot be killed and may still finish its side effect.
 
 ## Stack
@@ -44,7 +47,7 @@ Python 3.13, psycopg 3, Postgres 17 (docker compose, host port 5433), pytest, ru
 
 ## Layout
 
-- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI, `deadletter.py` dead-letter CLI, `fake_email.py` idempotent fake email service (table `sent_emails`).
+- `durable_engine/` the package. `db.py` connection settings, `migrate.py` migration runner, `engine.py` `@workflow`, `start_workflow`, `claim_run`, `WorkflowContext.step`, `execute_run`, `worker.py` worker loop, heartbeat, signals, CLI, `deadletter.py` dead-letter CLI, `api.py` FastAPI app (`POST /runs`, `GET /runs/{id}`, `POST /runs/{id}/signals/{name}`, `GET /health`; imports the modules in `WORKFLOW_MODULES`), `fake_email.py` idempotent fake email service (table `sent_emails`).
 - `migrations/` numbered SQL files, applied in filename order, each once.
 - `tests/` pytest tests. They need the Postgres from docker compose. They share the dev database: the `conn` fixture (`tests/conftest.py`) deletes only runs of workflows the tests registered.
 - `bench/` chaos benchmark (`chaos.py`, workflow `chaos_agent`) and its results table (`results.md`, one row per benchmark run).
@@ -63,6 +66,7 @@ ruff check . && ruff format --check .   # lint and format check (ruff format . t
 pytest -v                               # run tests
 
 python -m durable_engine.worker --id w1 --import my_app.workflows   # run a worker (Ctrl-C stops it after the current run)
+WORKFLOW_MODULES=my_app.workflows uvicorn durable_engine.api:app --port 8000   # run the HTTP API
 python -m durable_engine.deadletter list               # runs that used up their attempts
 python -m durable_engine.deadletter requeue <run_id>   # 5 more attempts, resumes after the last finished step
 
